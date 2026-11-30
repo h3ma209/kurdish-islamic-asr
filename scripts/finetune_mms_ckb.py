@@ -503,7 +503,7 @@ def train_mms_ckb_head(
         step = 0
         for s_idx, spath in enumerate(shard_order):
             shard_data = torch.load(spath, map_location="cpu")
-            train_batches = _make_length_bucketed_batches(shard_data, batch_size=batch_size, shuffle=True, max_batch_frames=9000)
+            train_batches = _make_length_bucketed_batches(shard_data, batch_size=batch_size, shuffle=True, max_batch_frames=3000)
             for b_idx, batch in enumerate(train_batches):
                 step += 1
                 loss = run_batch(batch, augment=True)
@@ -545,7 +545,7 @@ def train_mms_ckb_head(
                     sub = [x for x in shard_data if bool(x.get("is_ar", False)) == is_ar_grp]
                     if not sub:
                         continue
-                    for batch in _make_length_bucketed_batches(sub, batch_size=batch_size, shuffle=False):
+                    for batch in _make_length_bucketed_batches(sub, batch_size=batch_size, shuffle=False, max_batch_frames=3000):
                         loss = run_batch(batch, augment=False)
                         if not torch.isnan(loss) and not torch.isinf(loss):
                             if is_ar_grp:
