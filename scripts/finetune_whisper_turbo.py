@@ -125,6 +125,9 @@ def train_whisper_lora(
         bias="none",
     )
     model = get_peft_model(model, lora_cfg).to(device)
+    for p in model.parameters():
+        if p.requires_grad:
+            p.data = p.data.float()
     model.print_trainable_parameters()
 
     prompt_ids = processor.get_decoder_prompt_ids(language="ar", task="transcribe", no_timestamps=True)
