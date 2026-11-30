@@ -169,14 +169,15 @@ def _extract_hidden_states(
     enc.layer_norm = nn.Identity()
 
     speeds = (0.9, 1.0, 1.1) if speed_perturb else (1.0,)
-    meta: list[tuple[str, float, int, list[int]]] = []
+    meta: list[tuple[str, float, int, list[int], bool]] = []
     for s in samples:
         n_frames = sf.info(s["wav_path"]).frames
+        is_ar = bool(s.get("is_ar", False))
         for spd in speeds:
             est_len = int(n_frames / spd)
             if int((est_len / 16000.0) * 50) <= len(s["labels"]):
                 continue
-            meta.append((s["wav_path"], spd, est_len, s["labels"]))
+            meta.append((s["wav_path"], spd, est_len, s["labels"], is_ar))
 
     # Sort longest-first so large GPU allocations happen upfront without fragmentation
     meta.sort(key=lambda x: x[2], reverse=True)
@@ -205,7 +206,8 @@ def _extract_hidden_states(
         for batch in batches:
             wavs: list[np.ndarray] = []
             labels_list: list[list[int]] = []
-            for wav_path, spd, _, labels in batch:
+            is_ar_list: list[bool] = []
+            for wav_path, spd, _, labels, is_ar in batch:
                 wav_t = _load_wav_mono(wav_path)
                 if spd == 1.0:
                     w_aug = wav_t.numpy()
@@ -216,6 +218,7 @@ def _extract_hidden_states(
                     continue
                 wavs.append(w_aug)
                 labels_list.append(labels)
+                is_ar_list.append(is_ar)
 
             if not wavs:
                 done += len(batch)
@@ -239,6 +242,7 @@ def _extract_hidden_states(
                 shard_buf.append({
                     "hidden": hidden_batch[i, :int(flen)].contiguous(),
                     "labels": torch.tensor(labels_list[i], dtype=torch.long),
+                    "is_ar": is_ar_list[i],
                 })
                 total_saved += 1
 
@@ -292,9 +296,10 @@ def train_mms_ckb_head(
     lr: float = 5e-5,
     batch_size: int = 12,
     accum_steps: int = 1,
-    start_layer: int = 24,
+    start_layer: int = 16,
     speed_perturb: bool = False,
     use_cache: bool = True,
+    ar_upsample: int = 3,
 ):
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     use_amp = device == "cuda"
@@ -349,7 +354,8 @@ def train_mms_ckb_head(
                 if wav_path.exists() and item["duration"] >= 0.8:
                     labels = encode_bilingual(item["text"], vocab)
                     if len(labels) > 0 and int(item["duration"] * 50) >= len(labels):
-                        samples.append({"wav_path": str(wav_path), "labels": labels})
+                        is_ar = (jname == "quran_arabic.jsonl") or (item.get("language") == "ar")
+                        samples.append({"wav_path": str(wav_path), "labels": labels, "is_ar": is_ar})
                         cnt += 1
         print(f" - Loaded {cnt} clips from {jname}")
 
@@ -358,6 +364,10 @@ def train_mms_ckb_head(
     indices = np.random.permutation(len(samples))
     split = int(len(samples) * 0.92)
     train_samples = [samples[i] for i in indices[:split]]
+    if ar_upsample > 1:
+        ar_train = [s for s in train_samples if s["is_ar"]]
+        train_samples = train_samples + ar_train * (ar_upsample - 1)
+        print(f"Upsampled {len(ar_train)} Arabic train clips x{ar_upsample} -> {len(train_samples)} total train clips.")
     val_samples = [samples[i] for i in indices[split:]]
 
     shard_dir = OUTPUT_DIR / f"feature_shards_L{start_layer}"
@@ -369,6 +379,7 @@ def train_mms_ckb_head(
         if (
             manifest.get("n_samples") == len(samples)
             and manifest.get("speed_perturb") == speed_perturb
+            and manifest.get("ar_upsample", 1) == ar_upsample
             and all(Path(p).exists() for p in manifest.get("train_shards", []))
         ):
             train_shards = manifest["train_shards"]
@@ -405,6 +416,7 @@ def train_mms_ckb_head(
                 json.dumps({
                     "n_samples": len(samples),
                     "speed_perturb": speed_perturb,
+                    "ar_upsample": ar_upsample,
                     "train_shards": train_shards,
                     "val_shards": val_shards,
                     "n_train": n_train,
@@ -524,17 +536,29 @@ def train_mms_ckb_head(
 
         enc.layers.eval()
         model.lm_head.eval()
-        val_loss = 0.0
+        val_loss_ku, n_val_ku = 0.0, 0
+        val_loss_ar, n_val_ar = 0.0, 0
         with torch.no_grad():
             for spath in val_shards:
                 shard_data = torch.load(spath, map_location="cpu")
-                for batch in _make_length_bucketed_batches(shard_data, batch_size=batch_size, shuffle=False):
-                    loss = run_batch(batch, augment=False)
-                    if not torch.isnan(loss) and not torch.isinf(loss):
-                        val_loss += loss.item() * len(batch)
+                for is_ar_grp in (False, True):
+                    sub = [x for x in shard_data if bool(x.get("is_ar", False)) == is_ar_grp]
+                    if not sub:
+                        continue
+                    for batch in _make_length_bucketed_batches(sub, batch_size=batch_size, shuffle=False):
+                        loss = run_batch(batch, augment=False)
+                        if not torch.isnan(loss) and not torch.isinf(loss):
+                            if is_ar_grp:
+                                val_loss_ar += loss.item() * len(batch)
+                                n_val_ar += len(batch)
+                            else:
+                                val_loss_ku += loss.item() * len(batch)
+                                n_val_ku += len(batch)
                 del shard_data
 
-        val_loss /= max(n_val, 1)
+        avg_ku = val_loss_ku / max(n_val_ku, 1)
+        avg_ar = val_loss_ar / max(n_val_ar, 1)
+        val_loss = (0.5 * avg_ku + 0.5 * avg_ar) if (n_val_ku > 0 and n_val_ar > 0) else ((val_loss_ku + val_loss_ar) / max(n_val_ku + n_val_ar, 1))
         is_best = val_loss < best_val_loss
         if is_best:
             best_val_loss = val_loss
@@ -552,7 +576,7 @@ def train_mms_ckb_head(
                 shutil.copy2(saved_ckpt_path, drive_backup_dir / saved_ckpt_path.name)
                 shutil.copy2(OUTPUT_DIR / "vocab.json", drive_backup_dir / "vocab.json")
 
-        print(f"Epoch [{epoch:02d}/{epochs:02d}] | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} {'[BEST]' if is_best else ''}")
+        print(f"Epoch [{epoch:02d}/{epochs:02d}] | Train: {train_loss:.4f} | Val (bal): {val_loss:.4f} (ku={avg_ku:.4f}, ar={avg_ar:.4f}) {'[BEST]' if is_best else ''}")
 
     print(f"\nTraining completed in {time.time() - t0:.2f}s! Best Val Loss: {best_val_loss:.4f}")
     print(f"Saved fine-tuned adapter + head to: {saved_ckpt_path}")
@@ -564,7 +588,8 @@ if __name__ == "__main__":
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--accum-steps", type=int, default=1)
-    parser.add_argument("--start-layer", type=int, default=24)
+    parser.add_argument("--start-layer", type=int, default=16)
+    parser.add_argument("--ar-upsample", type=int, default=3)
     parser.add_argument("--speed-perturb", action="store_true")
     parser.add_argument("--no-cache", action="store_true")
     args = parser.parse_args()
@@ -576,4 +601,5 @@ if __name__ == "__main__":
         start_layer=args.start_layer,
         speed_perturb=args.speed_perturb,
         use_cache=not args.no_cache,
+        ar_upsample=args.ar_upsample,
     )
