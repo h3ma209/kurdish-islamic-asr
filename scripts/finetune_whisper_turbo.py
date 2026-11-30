@@ -185,6 +185,7 @@ def train_whisper_lora(
                 json.dumps({"n_samples": len(samples), "train_shards": train_shards, "val_shards": val_shards}),
                 encoding="utf-8",
             )
+        del encoder
 
     print("Freeing 32-layer encoder...")
     del model.model.encoder
@@ -200,7 +201,6 @@ def train_whisper_lora(
         r=lora_r,
         lora_alpha=lora_r * 2,
         target_modules=["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"],
-        modules_to_save=["proj_out"],
         lora_dropout=0.05,
         bias="none",
     )
@@ -253,8 +253,9 @@ def train_whisper_lora(
                 labels = labels.to(device, non_blocking=True)
 
                 dec_out = decoder(input_ids=dec_in, encoder_hidden_states=enc_h).last_hidden_state
-                logits = proj_out(dec_out)
-                loss = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                valid_mask = labels != -100
+                logits = proj_out(dec_out[valid_mask])
+                loss = criterion(logits, labels[valid_mask])
 
                 step += 1
                 if not torch.isnan(loss) and not torch.isinf(loss):
