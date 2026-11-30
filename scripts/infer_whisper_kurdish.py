@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Local Offline Whisper-Large-V3-Turbo (Fine-Tuned Decoder) + ScriptureRescorer
+Local Offline Whisper-Large-V3-Turbo (LoRA Adapter or Fine-Tuned Decoder) + ScriptureRescorer
 for Verbatim Central Kurdish (Sorani) + Classical Arabic Lectures.
-Runs 100% locally on Apple Silicon MPS.
+Runs 100% locally on Apple Silicon MPS / CUDA / CPU.
 """
 
 from __future__ import annotations
@@ -24,17 +24,19 @@ from transformers import WhisperForConditionalGeneration, WhisperProcessor
 from scripts.scripture_rescorer import ScriptureRescorer
 
 MODEL_ID = "openai/whisper-large-v3-turbo"
-CKPT_PATH = BASE_DIR / "data" / "models" / "whisper_turbo_islamic_kurdish" / "finetuned_decoder.pt"
+MODEL_DIR = BASE_DIR / "data" / "models" / "whisper_turbo_islamic_kurdish"
+LORA_DIR = MODEL_DIR / "lora_adapter"
+CKPT_PATH = MODEL_DIR / "finetuned_decoder.pt"
 
 
-def find_silence_split(wav: np.ndarray, sr: int = 16000, target_sec: float = 28.0, search_window: float = 4.0) -> int:
+def find_silence_split(wav: np.ndarray, sr: int = 16000, target_sec: float = 18.0, search_window: float = 4.0) -> int:
     """Finds the lowest-energy 100ms window around target_sec to split cleanly between words."""
     total = len(wav)
-    if total <= int(30.0 * sr):
+    if total <= int(22.0 * sr):
         return total
     center = int(target_sec * sr)
-    lo = max(int((target_sec - search_window) * sr), int(15.0 * sr))
-    hi = min(int((target_sec + 1.8) * sr), int(29.8 * sr), total)
+    lo = max(int((target_sec - search_window) * sr), int(8.0 * sr))
+    hi = min(int((target_sec + 3.0) * sr), int(22.0 * sr), total)
     win = int(0.1 * sr)
     best_idx = center
     best_e = float("inf")
@@ -48,13 +50,24 @@ def find_silence_split(wav: np.ndarray, sr: int = 16000, target_sec: float = 28.
 
 class WhisperKurdishTranscriber:
     def __init__(self, device: str = "mps"):
-        self.device = device if (device == "mps" and torch.backends.mps.is_available()) else "cpu"
-        t0 = time.time()
-        print(f"Loading {MODEL_ID} on {self.device}...")
-        self.processor = WhisperProcessor.from_pretrained(MODEL_ID)
-        self.model = WhisperForConditionalGeneration.from_pretrained(MODEL_ID, dtype=torch.float32)
+        if device == "cuda" and torch.cuda.is_available():
+            self.device = "cuda"
+        elif device == "mps" and torch.backends.mps.is_available():
+            self.device = "mps"
+        else:
+            self.device = "cpu"
 
-        if CKPT_PATH.exists():
+        self.dtype = torch.float16 if self.device in ("cuda", "mps") else torch.float32
+        t0 = time.time()
+        print(f"Loading {MODEL_ID} on {self.device} ({self.dtype})...")
+        self.processor = WhisperProcessor.from_pretrained(MODEL_ID)
+        self.model = WhisperForConditionalGeneration.from_pretrained(MODEL_ID, dtype=self.dtype)
+
+        if LORA_DIR.exists():
+            from peft import PeftModel
+            self.model = PeftModel.from_pretrained(self.model, str(LORA_DIR))
+            print(f"Loaded LoRA adapter from {LORA_DIR.name}!")
+        elif CKPT_PATH.exists():
             ckpt = torch.load(CKPT_PATH, map_location="cpu")
             self.model.model.decoder.load_state_dict(ckpt["decoder"])
             self.model.proj_out.load_state_dict(ckpt["proj_out"])
@@ -90,14 +103,16 @@ class WhisperKurdishTranscriber:
         with torch.no_grad():
             for ch in chunks:
                 inp = self.processor(ch, sampling_rate=16000, return_tensors="pt").input_features.to(
-                    self.device, dtype=torch.float32
+                    self.device, dtype=self.dtype
                 )
                 ids = self.model.generate(
                     inp,
                     forced_decoder_ids=self.forced_decoder_ids,
-                    max_new_tokens=256,
+                    max_new_tokens=220,
                     num_beams=num_beams,
+                    repetition_penalty=1.1,
                     no_repeat_ngram_size=4,
+                    condition_on_previous_text=False,
                 )
                 txt = self.processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
                 if txt:
