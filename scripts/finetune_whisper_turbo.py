@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-LoRA Fine-Tuner for OpenAI Whisper-Large-V3-Turbo on Bilingual Central Kurdish (Sorani)
-+ Classical Arabic Islamic Lectures (with Harakat, ﴿...﴾, «...», and Arabic root letters).
-Supports CUDA (Colab T4 fp16 + gradient checkpointing), Apple Silicon MPS, and CPU.
+Fast Disk-Sharded LoRA Fine-Tuner for OpenAI Whisper-Large-V3-Turbo Decoder
+on Bilingual Central Kurdish (Sorani) + Classical Arabic Islamic Lectures.
+1. Pre-extracts frozen 32-layer encoder hidden states ONCE to fp16 disk shards (~3 min on T4).
+2. Frees encoder, then trains LoRA (r=32) on the 4-layer decoder + proj_out in ~1-2 min/epoch (<4 GB VRAM).
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
+import gc
 import json
 import random
 import shutil
@@ -21,114 +22,109 @@ import torch
 import torch.nn as nn
 import torchaudio.functional as AF
 from peft import LoraConfig, get_peft_model
-from torch.utils.data import DataLoader, Dataset
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATASET_DIR = BASE_DIR / "data" / "dataset"
-OUTPUT_DIR = BASE_DIR / "data" / "models" / "whisper_turbo_islamic_kurdish" / "lora_adapter"
+MODEL_BASE_DIR = BASE_DIR / "data" / "models" / "whisper_turbo_islamic_kurdish"
+OUTPUT_DIR = MODEL_BASE_DIR / "lora_adapter"
+SHARD_DIR = MODEL_BASE_DIR / "enc_shards"
 MODEL_ID = "openai/whisper-large-v3-turbo"
 
 
-class WhisperASRDataset(Dataset):
-    def __init__(
-        self,
-        samples: list[dict],
-        processor: WhisperProcessor,
-        prefix_ids: list[int],
-        eos_id: int,
-        speed_perturb: bool = False,
-    ):
-        self.samples = samples
-        self.processor = processor
-        self.prefix_ids = prefix_ids
-        self.eos_id = eos_id
-        self.speed_perturb = speed_perturb
-
-    def __len__(self) -> int:
-        return len(self.samples)
-
-    def __getitem__(self, idx: int) -> dict:
-        s = self.samples[idx]
-        wav, sr = sf.read(s["wav_path"])
-        if len(wav.shape) > 1:
-            wav = wav.mean(axis=1)
-        wav_t = torch.from_numpy(wav.astype("float32"))
-        if sr != 16000:
-            wav_t = AF.resample(wav_t.unsqueeze(0), sr, 16000).squeeze(0)
-        if self.speed_perturb and random.random() < 0.5:
-            spd = random.choice((0.9, 1.1))
-            wav_t = AF.resample(wav_t.unsqueeze(0), int(16000 * spd), 16000).squeeze(0)
-
-        feats = self.processor(wav_t.numpy(), sampling_rate=16000, return_tensors="pt").input_features[0]
-        full_seq = self.prefix_ids + s["tok_ids"] + [self.eos_id]
-        dec_input = torch.tensor(full_seq[:-1], dtype=torch.long)
-        labels = torch.tensor(
-            [-100] * (len(self.prefix_ids) - 1) + full_seq[len(self.prefix_ids) :],
-            dtype=torch.long,
-        )
-        return {
-            "input_features": feats,
-            "dec_input": dec_input,
-            "labels": labels,
-            "is_ar": s["is_ar"],
-        }
+def _load_wav_16k(wav_path: str) -> np.ndarray:
+    wav, sr = sf.read(wav_path)
+    if len(wav.shape) > 1:
+        wav = wav.mean(axis=1)
+    if sr != 16000:
+        wav = AF.resample(torch.from_numpy(wav.astype("float32")).unsqueeze(0), sr, 16000).squeeze(0).numpy()
+    return wav.astype("float32")
 
 
-def collate_whisper_batch(batch: list[dict], pad_token_id: int) -> dict:
-    input_features = torch.stack([b["input_features"] for b in batch])
-    max_len = max(b["dec_input"].shape[0] for b in batch)
-    dec_inputs = torch.full((len(batch), max_len), pad_token_id, dtype=torch.long)
-    labels = torch.full((len(batch), max_len), -100, dtype=torch.long)
-    for i, b in enumerate(batch):
-        n = b["dec_input"].shape[0]
-        dec_inputs[i, :n] = b["dec_input"]
-        labels[i, :n] = b["labels"]
-    is_ar = torch.tensor([b["is_ar"] for b in batch], dtype=torch.bool)
-    return {
-        "input_features": input_features,
-        "dec_input": dec_inputs,
-        "labels": labels,
-        "is_ar": is_ar,
-    }
+def _extract_encoder_shards(
+    samples: list[dict],
+    processor: WhisperProcessor,
+    encoder: nn.Module,
+    prefix_ids: list[int],
+    eos_id: int,
+    device: str,
+    enc_dtype: torch.dtype,
+    split_name: str,
+    batch_size: int = 16,
+    shard_size: int = 256,
+) -> list[str]:
+    SHARD_DIR.mkdir(parents=True, exist_ok=True)
+    shard_paths: list[str] = []
+    buf: list[dict] = []
+    shard_idx = 0
+
+    def _flush():
+        nonlocal shard_idx
+        if not buf:
+            return
+        spath = SHARD_DIR / f"{split_name}_{shard_idx:03d}.pt"
+        torch.save(buf, spath)
+        shard_paths.append(str(spath))
+        buf.clear()
+        shard_idx += 1
+
+    with torch.no_grad():
+        for start in range(0, len(samples), batch_size):
+            batch = samples[start : start + batch_size]
+            wavs = [_load_wav_16k(s["wav_path"]) for s in batch]
+            feats = processor(wavs, sampling_rate=16000, return_tensors="pt").input_features.to(device, dtype=enc_dtype)
+            enc_hidden = encoder(feats).last_hidden_state.half().cpu()  # [B, 1500, 1280]
+
+            for i, s in enumerate(batch):
+                full_seq = prefix_ids + s["tok_ids"] + [eos_id]
+                buf.append({
+                    "enc_hidden": enc_hidden[i].contiguous(),
+                    "dec_input": torch.tensor(full_seq[:-1], dtype=torch.long),
+                    "labels": torch.tensor([-100] * (len(prefix_ids) - 1) + full_seq[len(prefix_ids) :], dtype=torch.long),
+                    "is_ar": bool(s["is_ar"]),
+                })
+                if len(buf) >= shard_size:
+                    _flush()
+
+            done = min(start + batch_size, len(samples))
+            if done % 640 == 0 or done == len(samples):
+                print(f" - [{done}/{len(samples)}] {split_name} encoder features extracted...")
+
+    _flush()
+    return shard_paths
+
+
+def _collate_shard_batch(items: list[dict], pad_id: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    enc_h = torch.stack([x["enc_hidden"] for x in items])
+    max_len = max(x["dec_input"].shape[0] for x in items)
+    dec_in = torch.full((len(items), max_len), pad_id, dtype=torch.long)
+    labels = torch.full((len(items), max_len), -100, dtype=torch.long)
+    for i, x in enumerate(items):
+        n = x["dec_input"].shape[0]
+        dec_in[i, :n] = x["dec_input"]
+        labels[i, :n] = x["labels"]
+    return enc_h, dec_in, labels
 
 
 def train_whisper_lora(
-    epochs: int = 6,
+    epochs: int = 8,
     lr: float = 1e-4,
     batch_size: int = 8,
     accum_steps: int = 2,
     ar_upsample: int = 3,
-    lora_r: int = 16,
-    speed_perturb: bool = False,
+    lora_r: int = 32,
+    use_cache: bool = True,
 ):
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-    use_amp = device == "cuda"
+    enc_dtype = torch.float16 if device in ("cuda", "mps") else torch.float32
     print(
-        f"LoRA Fine-Tuning {MODEL_ID} on {device} "
-        f"(amp={use_amp}, bs={batch_size}, accum={accum_steps}, r={lora_r}, ar_upsample={ar_upsample}, speed={speed_perturb})..."
+        f"LoRA Fine-Tuning {MODEL_ID} decoder on {device} "
+        f"(bs={batch_size}, accum={accum_steps}, r={lora_r}, ar_upsample={ar_upsample})..."
     )
 
     processor = WhisperProcessor.from_pretrained(MODEL_ID)
-    load_dtype = torch.float16 if device == "cuda" else torch.float32
-    model = WhisperForConditionalGeneration.from_pretrained(MODEL_ID, dtype=load_dtype)
+    model = WhisperForConditionalGeneration.from_pretrained(MODEL_ID, dtype=enc_dtype)
     model.config.use_cache = False
-    if device == "cuda":
-        model.gradient_checkpointing_enable()
-        model.enable_input_require_grads()
-
-    lora_cfg = LoraConfig(
-        r=lora_r,
-        lora_alpha=lora_r * 2,
-        target_modules=["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"],
-        lora_dropout=0.05,
-        bias="none",
-    )
-    model = get_peft_model(model, lora_cfg).to(device)
-    for p in model.parameters():
-        if p.requires_grad:
-            p.data = p.data.float()
-    model.print_trainable_parameters()
 
     prompt_ids = processor.get_decoder_prompt_ids(language="ar", task="transcribe", no_timestamps=True)
     sot_id = model.config.decoder_start_token_id
@@ -161,33 +157,68 @@ def train_whisper_lora(
     indices = np.random.permutation(len(samples))
     split = int(len(samples) * 0.92)
     train_samples = [samples[i] for i in indices[:split]]
-    if ar_upsample > 1:
-        ar_train = [s for s in train_samples if s["is_ar"]]
-        train_samples = train_samples + ar_train * (ar_upsample - 1)
-        print(f"Upsampled {len(ar_train)} Arabic train clips x{ar_upsample} -> {len(train_samples)} total train clips.")
     val_samples = [samples[i] for i in indices[split:]]
 
-    train_ds = WhisperASRDataset(train_samples, processor, prefix_ids, eos_id, speed_perturb=speed_perturb)
-    val_ds = WhisperASRDataset(val_samples, processor, prefix_ids, eos_id, speed_perturb=False)
+    manifest_path = SHARD_DIR / "manifest.json"
+    train_shards, val_shards = None, None
+    if use_cache and manifest_path.exists():
+        m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if m.get("n_samples") == len(samples) and all(Path(p).exists() for p in m.get("train_shards", [])):
+            train_shards, val_shards = m["train_shards"], m["val_shards"]
+            print(f"Loaded cached encoder shards ({len(train_shards)} train, {len(val_shards)} val).")
 
-    num_workers = 2 if device == "cuda" else 0
-    collate_fn = lambda b: collate_whisper_batch(b, pad_id)
-    train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers,
-        pin_memory=(device == "cuda"), collate_fn=collate_fn,
-    )
-    val_loader = DataLoader(
-        val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers,
-        pin_memory=(device == "cuda"), collate_fn=collate_fn,
-    )
+    if train_shards is None:
+        if SHARD_DIR.exists():
+            shutil.rmtree(SHARD_DIR)
+        print(f"Pre-extracting frozen encoder hidden states for {len(samples)} clips...")
+        t_ext = time.time()
+        encoder = model.get_encoder().to(device).eval()
+        train_shards = _extract_encoder_shards(
+            train_samples, processor, encoder, prefix_ids, eos_id, device, enc_dtype, "train"
+        )
+        val_shards = _extract_encoder_shards(
+            val_samples, processor, encoder, prefix_ids, eos_id, device, enc_dtype, "val"
+        )
+        print(f"Encoder extraction complete in {time.time() - t_ext:.2f}s!")
+        if use_cache:
+            manifest_path.write_text(
+                json.dumps({"n_samples": len(samples), "train_shards": train_shards, "val_shards": val_shards}),
+                encoding="utf-8",
+            )
 
+    print("Freeing 32-layer encoder...")
+    del model.model.encoder
+    gc.collect()
+    if device == "cuda":
+        torch.cuda.empty_cache()
+    elif device == "mps":
+        torch.mps.empty_cache()
+
+    # Cast 4-layer decoder + proj_out to fp32 (tiny: <1.5 GB) so AdamW + LoRA are rock-solid with zero GradScaler issues
+    model = model.float()
+    lora_cfg = LoraConfig(
+        r=lora_r,
+        lora_alpha=lora_r * 2,
+        target_modules=["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"],
+        modules_to_save=["proj_out"],
+        lora_dropout=0.05,
+        bias="none",
+    )
+    model = get_peft_model(model, lora_cfg).to(device)
+    model.print_trainable_parameters()
+
+    decoder = model.base_model.model.model.decoder
+    proj_out = model.base_model.model.proj_out
     trainable_params = [p for p in model.parameters() if p.requires_grad]
+
+    # Estimate steps per epoch (accounting for ar_upsample on Arabic items in shards)
+    est_train_items = len(train_samples) + sum(1 for s in train_samples if s["is_ar"]) * max(0, ar_upsample - 1)
+    est_steps_per_ep = max(1, (est_train_items + batch_size - 1) // batch_size)
+    total_opt_steps = max((est_steps_per_ep // accum_steps) * epochs, 1)
+
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.01)
-    total_steps = max((len(train_loader) // accum_steps) * epochs, 1)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=1e-6)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=1e-6)
     criterion = nn.CrossEntropyLoss(ignore_index=-100, label_smoothing=0.05)
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-    amp_ctx = torch.amp.autocast("cuda", dtype=torch.float16) if use_amp else contextlib.nullcontext()
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     drive_backup_dir = Path("/content/drive/MyDrive/kurdish_asr_output/whisper_lora_adapter")
@@ -200,39 +231,44 @@ def train_whisper_lora(
         model.train()
         train_loss = 0.0
         seen = 0
+        shard_order = list(train_shards)
+        random.shuffle(shard_order)
         optimizer.zero_grad(set_to_none=True)
 
-        for step, batch in enumerate(train_loader, 1):
-            feats = batch["input_features"].to(device, dtype=load_dtype, non_blocking=True)
-            dec_in = batch["dec_input"].to(device, non_blocking=True)
-            labels = batch["labels"].to(device, non_blocking=True)
+        step = 0
+        for s_idx, spath in enumerate(shard_order):
+            raw_items = torch.load(spath, map_location="cpu")
+            if ar_upsample > 1:
+                ar_items = [x for x in raw_items if x.get("is_ar")]
+                shard_items = raw_items + ar_items * (ar_upsample - 1)
+            else:
+                shard_items = raw_items
+            random.shuffle(shard_items)
 
-            with amp_ctx:
-                out = model(input_features=feats, decoder_input_ids=dec_in)
-                loss = criterion(out.logits.float().view(-1, out.logits.size(-1)), labels.view(-1))
+            for b_start in range(0, len(shard_items), batch_size):
+                batch = shard_items[b_start : b_start + batch_size]
+                enc_h, dec_in, labels = _collate_shard_batch(batch, pad_id)
+                enc_h = enc_h.to(device, dtype=torch.float32, non_blocking=True)
+                dec_in = dec_in.to(device, non_blocking=True)
+                labels = labels.to(device, non_blocking=True)
 
-            if not torch.isnan(loss) and not torch.isinf(loss):
-                scaler.scale(loss / accum_steps).backward()
-                train_loss += loss.item() * feats.size(0)
-            seen += feats.size(0)
+                dec_out = decoder(input_ids=dec_in, encoder_hidden_states=enc_h).last_hidden_state
+                logits = proj_out(dec_out)
+                loss = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
 
-            if step % accum_steps == 0 or step == len(train_loader):
-                if use_amp:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
+                step += 1
+                if not torch.isnan(loss) and not torch.isinf(loss):
+                    (loss / accum_steps).backward()
+                    train_loss += loss.item() * len(batch)
+                seen += len(batch)
+
+                is_last = (s_idx == len(shard_order) - 1) and (b_start + batch_size >= len(shard_items))
+                if step % accum_steps == 0 or is_last:
                     torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
                     optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-
-            if step % 150 == 0 or step == len(train_loader):
-                print(
-                    f"  Epoch [{epoch:02d}/{epochs:02d}] step {step}/{len(train_loader)} "
-                    f"| loss: {train_loss / max(seen, 1):.4f} | {time.time() - t_ep:.1f}s"
-                )
+                    scheduler.step()
+                    optimizer.zero_grad(set_to_none=True)
+            del raw_items, shard_items
 
         train_loss /= max(seen, 1)
 
@@ -240,21 +276,26 @@ def train_whisper_lora(
         val_ku, n_ku = 0.0, 0
         val_ar, n_ar = 0.0, 0
         with torch.no_grad():
-            for batch in val_loader:
-                feats = batch["input_features"].to(device, dtype=load_dtype, non_blocking=True)
-                dec_in = batch["dec_input"].to(device, non_blocking=True)
-                labels = batch["labels"].to(device, non_blocking=True)
-                with amp_ctx:
-                    logits = model(input_features=feats, decoder_input_ids=dec_in).logits.float()
-                for i in range(feats.size(0)):
-                    l_i = criterion(logits[i].view(-1, logits.size(-1)), labels[i].view(-1))
-                    if not torch.isnan(l_i) and not torch.isinf(l_i):
-                        if batch["is_ar"][i]:
-                            val_ar += l_i.item()
-                            n_ar += 1
-                        else:
-                            val_ku += l_i.item()
-                            n_ku += 1
+            for spath in val_shards:
+                shard_items = torch.load(spath, map_location="cpu")
+                for b_start in range(0, len(shard_items), batch_size):
+                    batch = shard_items[b_start : b_start + batch_size]
+                    enc_h, dec_in, labels = _collate_shard_batch(batch, pad_id)
+                    enc_h = enc_h.to(device, dtype=torch.float32, non_blocking=True)
+                    dec_in = dec_in.to(device, non_blocking=True)
+                    labels = labels.to(device, non_blocking=True)
+
+                    logits = proj_out(decoder(input_ids=dec_in, encoder_hidden_states=enc_h).last_hidden_state)
+                    for i in range(len(batch)):
+                        l_i = criterion(logits[i].view(-1, logits.size(-1)), labels[i].view(-1))
+                        if not torch.isnan(l_i) and not torch.isinf(l_i):
+                            if batch[i].get("is_ar"):
+                                val_ar += l_i.item()
+                                n_ar += 1
+                            else:
+                                val_ku += l_i.item()
+                                n_ku += 1
+                del shard_items
 
         avg_ku = val_ku / max(n_ku, 1)
         avg_ar = val_ar / max(n_ar, 1)
@@ -270,7 +311,7 @@ def train_whisper_lora(
                 shutil.copytree(OUTPUT_DIR, drive_backup_dir)
 
         print(
-            f"Epoch [{epoch:02d}/{epochs:02d}] | Train: {train_loss:.4f} | "
+            f"Epoch [{epoch:02d}/{epochs:02d}] ({time.time() - t_ep:.1f}s) | Train: {train_loss:.4f} | "
             f"Val (bal): {val_loss:.4f} (ku={avg_ku:.4f}, ar={avg_ar:.4f}) {'[BEST]' if is_best else ''}"
         )
 
@@ -280,13 +321,13 @@ def train_whisper_lora(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=6)
+    parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--accum-steps", type=int, default=2)
     parser.add_argument("--ar-upsample", type=int, default=3)
-    parser.add_argument("--lora-r", type=int, default=16)
-    parser.add_argument("--speed-perturb", action="store_true")
+    parser.add_argument("--lora-r", type=int, default=32)
+    parser.add_argument("--no-cache", action="store_true")
     args = parser.parse_args()
     train_whisper_lora(
         epochs=args.epochs,
@@ -295,5 +336,5 @@ if __name__ == "__main__":
         accum_steps=args.accum_steps,
         ar_upsample=args.ar_upsample,
         lora_r=args.lora_r,
-        speed_perturb=args.speed_perturb,
+        use_cache=not args.no_cache,
     )
