@@ -1,11 +1,16 @@
 # Kurdish Islamic ASR (`kurdish-islamic-asr`)
 
-Standalone local Central Kurdish (Sorani, `ckb`) + Classical Arabic Islamic speech-to-text model (**zero LLM**).
+Standalone local Central Kurdish (Sorani, `ckb`) speech-to-text built on **Pure Stock Meta `facebook/mms-1b-all` (`ckb`)** (**zero LLM, zero custom adapter overfitting, ~21–27x real-time** on Apple Silicon MPS).
 
-## Architecture
-1. **Acoustic Model**: Meta `facebook/mms-1b-all` (`ckb` adapter) fine-tuned on Top-24 transformer layers (`24..47`) + CTC `lm_head` (`data/models/mms_1b_islamic_kurdish/finetuned_ckb_adapter.pt`, ~4.7 MB).
-2. **Language Model**: 3-gram Sorani Islamic KenLM ARPA (`data/models/mms_1b_islamic_kurdish/kurdish_islamic_3gram.arpa`, ~7.5 MB) with beam search decoding + frame-aligned word de-gluing (`scripts/infer_custom_mms.py`).
-3. **Scripture & Harakat Rescorer**: Space-invariant 3-gram phonetic fuzzy matcher (`scripts/scripture_rescorer.py`) backed by `data/quran/scriptures.db` (`6,236` Quran ayahs, Hadiths, Azkar) + common Islamic formulas (`صَلَّى اللَّهُ عَلَيْهِ وَسَلَّمَ`, `سُبْحَانَهُ وَتَعَالَى`, etc.) to restore spoken phonetic Arabic spans into authentic Uthmani Matn with full Tashkeel (Harakat).
+## Primary Inference (Pure Stock MMS-1B)
+Benchmarking showed pure stock `facebook/mms-1b-all` (`ckb`) generalizes far better across unseen Kurdish speakers than small-dataset fine-tuned adapters or aggressive KenLM OOV pruning:
+
+```bash
+python scripts/transcribe_pure_mms.py path/to/audio.wav
+```
+
+- Auto-chunks long lectures (`>75s`) on low-energy pauses (`--chunk-sec 60.0`) so 30+ min audio runs cleanly on MPS/CUDA/CPU.
+- First run caches `facebook/mms-1b-all` (`~4 GB`) from Hugging Face.
 
 ## Quickstart
 
@@ -14,16 +19,13 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-python scripts/infer_custom_mms.py path/to/audio.wav
+python scripts/transcribe_pure_mms.py path/to/audio.wav
 ```
 
-- First run downloads the base `facebook/mms-1b-all` weights from Hugging Face (`~4 GB` cached locally), then loads the included `ckb` fine-tuned adapter, KenLM ARPA, and scripture index.
-- Runs on Apple Silicon (`mps`), CUDA (`cuda`), or `cpu`.
-
 ## Key Files
-- `scripts/infer_custom_mms.py` — standalone inference CLI
-- `scripts/scripture_rescorer.py` — phonetic Quran/Hadith/Honorifics harakat rescorer
-- `scripts/finetune_mms_ckb.py` — Top-24 MMS-1B adapter + SpecAugment training script
+- `scripts/transcribe_pure_mms.py` — **primary** pure stock `MMS-1B` (`ckb`) transcriber (recommended)
+- `scripts/infer_dual_lang.py` — experimental dual-router (`MMS-1B ckb` + `Whisper-large-v3-turbo` for Arabic chunks)
+- `scripts/scripture_rescorer.py` — phonetic Quran/Hadith/Honorifics harakat rescorer backed by `data/quran/scriptures.db`
+- `scripts/infer_custom_mms.py` — legacy fine-tuned adapter + 3-gram KenLM CLI (`data/models/mms_1b_islamic_kurdish/`)
+- `scripts/finetune_mms_ckb.py` — MMS-1B adapter + SpecAugment training script
 - `scripts/build_kenlm_arpa.py` — KenLM 3-gram ARPA builder aligned to MMS `ckb` vocab
-- `data/models/mms_1b_islamic_kurdish/` — fine-tuned adapter weights, vocab, and 3-gram ARPA
-- `data/quran/scriptures.db` — compact SQLite index of Quran ayahs, hadiths, and azkar
