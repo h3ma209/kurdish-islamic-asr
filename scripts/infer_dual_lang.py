@@ -195,37 +195,14 @@ class DualLangTranscriber:
 
 
 if __name__ == "__main__":
-    import re
-    clips = [
-        ("test_1min_unseen", "data/mela_halo/test_1min_unseen.wav", "data/mela_halo/test_1min_unseen_transcription(correct-fully).txt"),
-        ("test_tawhid_part_4b", "data/mela_halo/test_unseen_tawhid_part4b.wav", "data/mela_halo/test_tawhid_part_4b_transcription(correct-fully).txt"),
-        ("test_lecture_2", "data/mela_halo/test_1min_unseen_lecture2.wav", "data/mela_halo/test_lecture_2_transcription(fully-correct).txt"),
-        ("test_shia_lecture", "data/mela_halo/test_unseen_shia_lecture.wav", "data/mela_halo/test_shia_lecture_transcription(correct-fully).txt"),
-    ]
+    import argparse
 
-    def norm(t):
-        t = re.sub(r"\[\d{2}:\d{2}\s*-\s*\d{2}:\d{2}\]\s*", "", t)
-        t = re.sub(r"[\u064B-\u065F\u0670\u06D6-\u06ED]", "", t)
-        t = re.sub(r"[،؛؟.!:«»﴿﴾\"()\-]", " ", t)
-        return " ".join(t.split())
-
-    def lev(a, b):
-        dp = list(range(len(b) + 1))
-        for i, x in enumerate(a, 1):
-            ndp = [i]
-            for j, y in enumerate(b, 1):
-                ndp.append(min(dp[j] + 1, ndp[j - 1] + 1, dp[j - 1] + (x != y)))
-            dp = ndp
-        return dp[-1]
+    parser = argparse.ArgumentParser(description="Dual-Model Kurdish (MMS-1B) + Arabic (Whisper) Transcriber")
+    parser.add_argument("audio", type=Path, help="Path to audio file (.wav, .mp3, etc.)")
+    parser.add_argument("--ar-threshold", type=float, default=0.25)
+    args = parser.parse_args()
 
     tr = DualLangTranscriber(device="mps")
-    for name, wav_p, ref_p in clips:
-        res = tr.transcribe(wav_p)
-        ref = norm(open(ref_p).read())
-        hyp = norm(res["transcription"])
-        wer = lev(ref.split(), hyp.split()) / max(1, len(ref.split())) * 100
-        cer = lev(list(ref), list(hyp)) / max(1, len(ref)) * 100
-        print(f"\n=== {name}: WER={wer:.1f}% CER={cer:.1f}% ({res['total_time_sec']}s, {res['segments']} segs) ===")
-        for rlog in res["routing"]:
-            print(" ", rlog)
-        print("HYP:", res["transcription"])
+    res = tr.transcribe(args.audio, ar_threshold=args.ar_threshold)
+    print(f"\n[{Path(res['audio']).name}] {res['duration_sec']}s in {res['total_time_sec']}s ({res['segments']} segs)")
+    print(res["transcription"])
